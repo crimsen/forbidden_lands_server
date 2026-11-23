@@ -1,3 +1,13 @@
 /target
 /.env
 /data
+
+# AI-Agenten und lokale Werkzeuge (nicht ins Repo)
+AGENTS.md
+CLAUDE.md
+.codegraph/
+.opencode/
+.cursor/
+.aider*
+.continue/
+.github/copilot-instructions.md
