@@ -1,0 +1,42 @@
+# Fertige Umgebung: MariaDB + Cloud-Server.
+#   cp .env.example .env   # Passwörter setzen
+#   docker compose up -d --build
+# Registrierung:
+#   docker compose run --rm server player add "Anna"
+
+services:
+  db:
+    image: mariadb:11.4
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: ${DB_NAME:-forbidden_lands}
+      MARIADB_USER: ${DB_USER:-forbidden_lands}
+      MARIADB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD in .env setzen}
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?DB_ROOT_PASSWORD in .env setzen}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    volumes:
+      - db-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    # Kein "ports": die Datenbank bleibt im Compose-Netz.
+
+  server:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: mysql://${DB_USER:-forbidden_lands}:${DB_PASSWORD}@db:3306/${DB_NAME:-forbidden_lands}
+      BIND_ADDR: 0.0.0.0:8787
+    ports:
+      # Nur lokal veröffentlichen; der Apache-Reverse-Proxy proxyt nach außen.
+      - "127.0.0.1:8787:8787"
+
+volumes:
+  db-data:
