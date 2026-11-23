@@ -34,7 +34,15 @@ async fn list(
     Player(player): Player,
 ) -> Result<Json<Vec<CharacterSummary>>, ApiError> {
     let rows = db::list_characters(&state.db, player.id).await?;
-    Ok(Json(rows.into_iter().map(summary).collect()))
+    let pictures = db::picture_revisions(&state.db, player.id).await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|model| {
+                let picture_rev = pictures.get(&model.character_id).copied();
+                summary(model, picture_rev)
+            })
+            .collect(),
+    ))
 }
 
 async fn get_one(
@@ -126,13 +134,17 @@ fn validate_character_id(character_id: &str) -> Result<(), ApiError> {
         .map_err(|_| ApiError::BadRequest("Ungültige Charakter-ID.".to_string()))
 }
 
-fn summary(model: character::Model) -> CharacterSummary {
+fn summary(
+    model: character::Model,
+    picture_rev: Option<i64>,
+) -> CharacterSummary {
     CharacterSummary {
         id: model.character_id,
         name: model.name,
         rev: model.rev,
         updated_at: model.updated_at,
         deleted: model.deleted,
+        picture_rev,
     }
 }
 

@@ -11,6 +11,8 @@ pub struct CharacterSummary {
     pub rev: i64,
     pub updated_at: i64,
     pub deleted: bool,
+    /// Server-Revision des Bildes, `None` wenn keines vorhanden ist.
+    pub picture_rev: Option<i64>,
 }
 
 /// Vollständiger Charakterzustand (ohne Bild).

@@ -131,6 +131,22 @@ pub async fn find_character(
         .map_err(|error| error.to_string())
 }
 
+/// Bild-Revisionen je Charakter (für die Liste; `characterId → rev`).
+pub async fn picture_revisions(
+    db: &DatabaseConnection,
+    player_id: i64,
+) -> Result<std::collections::HashMap<String, i64>, String> {
+    let rows = character_picture::Entity::find()
+        .filter(character_picture::Column::PlayerId.eq(player_id))
+        .all(db)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.character_id, row.rev))
+        .collect())
+}
+
 /// Speichert einen Charakterstand mit optimistischer Nebenläufigkeit.
 ///
 /// Ein unbekannter Charakter wird angelegt; sonst muss `base_rev` zum aktuellen
