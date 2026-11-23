@@ -7,6 +7,7 @@ mod api;
 mod auth;
 mod config;
 mod db;
+mod model;
 
 use clap::{Parser, Subcommand};
 
