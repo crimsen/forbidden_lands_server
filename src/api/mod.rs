@@ -4,6 +4,7 @@ pub mod auth;
 pub mod characters;
 pub mod error;
 pub mod health;
+pub mod relay;
 
 use axum::routing::get;
 use axum::Router;
@@ -18,6 +19,7 @@ const MAX_BODY_BYTES: usize = 12 * 1024 * 1024;
 #[derive(Clone)]
 pub struct AppState {
     pub db: DatabaseConnection,
+    pub relay: relay::Relay,
 }
 
 /// Baut den Router. `/health` ist offen, alles andere verlangt Auth.
@@ -25,7 +27,11 @@ pub fn router(db: DatabaseConnection) -> Router {
     Router::new()
         .route("/health", get(health::health))
         .merge(characters::routes())
+        .merge(relay::routes())
         .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
         .layer(TraceLayer::new_for_http())
-        .with_state(AppState { db })
+        .with_state(AppState {
+            db,
+            relay: relay::Relay::default(),
+        })
 }

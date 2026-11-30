@@ -1,0 +1,198 @@
+//! WSS-Relay der Owlbear-Bridge.
+//!
+//! Chrome blockiert `ws://localhost` aus dem Owlbear-iframe (Local Network
+//! Access). Stattdessen verbinden sich App (Host) und Extension (Client)
+//! **ausgehend** zu diesem Relay und werden über den Kopplungscode einander
+//! zugeordnet. Das Relay leitet nur Text durch und kennt das Protokoll nicht.
+//!
+//! Sicherheit: Der Kopplungscode (hoch-entropische UUID aus der App) ist das
+//! gemeinsame Geheimnis beider Seiten. Das Relay selbst authentifiziert nicht —
+//! Fremde ohne Code können nur ihren eigenen Raum öffnen.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Query, State};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::Router;
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use tokio::sync::mpsc;
+
+use crate::api::AppState;
+
+/// Obergrenze einer weitergeleiteten Nachricht (DoS-Schutz, wie in der App).
+const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+
+/// Welche Seite der Bridge eine Relay-Verbindung ist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Host,
+    Client,
+}
+
+/// Paart App (Host) und Extension (Client) je Kopplungscode.
+#[derive(Clone, Default)]
+pub struct Relay {
+    rooms: Arc<Mutex<HashMap<String, Room>>>,
+}
+
+#[derive(Default)]
+struct Room {
+    host: Option<mpsc::UnboundedSender<String>>,
+    client: Option<mpsc::UnboundedSender<String>>,
+}
+
+impl Relay {
+    /// Trägt eine Seite eines Raums ein (ersetzt eine ältere Verbindung).
+    pub fn join(
+        &self,
+        token: &str,
+        role: Role,
+        sender: mpsc::UnboundedSender<String>,
+    ) {
+        let mut rooms = self.rooms.lock().expect("Relay-Mutex");
+        let room = rooms.entry(token.to_string()).or_default();
+        match role {
+            Role::Host => room.host = Some(sender),
+            Role::Client => room.client = Some(sender),
+        }
+    }
+
+    /// Entfernt eine Seite; leere Räume werden verworfen.
+    pub fn leave(&self, token: &str, role: Role) {
+        let mut rooms = self.rooms.lock().expect("Relay-Mutex");
+        if let Some(room) = rooms.get_mut(token) {
+            match role {
+                Role::Host => room.host = None,
+                Role::Client => room.client = None,
+            }
+            if room.host.is_none() && room.client.is_none() {
+                rooms.remove(token);
+            }
+        }
+    }
+
+    /// Leitet Text an die Gegenseite weiter (no-op, wenn sie fehlt).
+    pub fn forward(&self, token: &str, from: Role, text: String) {
+        let rooms = self.rooms.lock().expect("Relay-Mutex");
+        let Some(room) = rooms.get(token) else { return };
+        let peer = match from {
+            Role::Host => &room.client,
+            Role::Client => &room.host,
+        };
+        if let Some(sender) = peer {
+            let _ = sender.send(text);
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RelayQuery {
+    token: String,
+    role: String,
+}
+
+/// Routen des Relays.
+pub fn routes() -> Router<AppState> {
+    Router::new().route("/bridge/relay", get(upgrade))
+}
+
+async fn upgrade(
+    ws: WebSocketUpgrade,
+    Query(query): Query<RelayQuery>,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle(socket, query, state.relay))
+}
+
+async fn handle(socket: WebSocket, query: RelayQuery, relay: Relay) {
+    let role = match query.role.as_str() {
+        "host" => Role::Host,
+        "client" => Role::Client,
+        _ => return,
+    };
+    let token = query.token;
+    if token.is_empty() {
+        return;
+    }
+
+    let (sender, mut outgoing) = mpsc::unbounded_channel::<String>();
+    relay.join(&token, role, sender);
+
+    let (mut sink, mut source) = socket.split();
+    loop {
+        tokio::select! {
+            out = outgoing.recv() => {
+                let Some(text) = out else { break };
+                if sink.send(Message::Text(text.into())).await.is_err() {
+                    break;
+                }
+            }
+            incoming = source.next() => {
+                let Some(Ok(message)) = incoming else { break };
+                match message {
+                    Message::Text(text) => {
+                        if text.len() > MAX_MESSAGE_BYTES {
+                            tracing::warn!(
+                                "Relay: Nachricht zu groß ({} Bytes)",
+                                text.len()
+                            );
+                            continue;
+                        }
+                        relay.forward(&token, role, text.to_string());
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    relay.leave(&token, role);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwards_only_to_the_peer() {
+        let relay = Relay::default();
+        let (host_tx, mut host_rx) = mpsc::unbounded_channel();
+        let (client_tx, mut client_rx) = mpsc::unbounded_channel();
+        relay.join("t", Role::Host, host_tx);
+        relay.join("t", Role::Client, client_tx);
+
+        relay.forward("t", Role::Host, "vom-host".into());
+        assert_eq!(client_rx.try_recv().as_deref(), Ok("vom-host"));
+        assert!(host_rx.try_recv().is_err());
+
+        relay.forward("t", Role::Client, "vom-client".into());
+        assert_eq!(host_rx.try_recv().as_deref(), Ok("vom-client"));
+        assert!(client_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn drops_without_a_peer() {
+        let relay = Relay::default();
+        let (host_tx, _) = mpsc::unbounded_channel();
+        relay.join("t", Role::Host, host_tx);
+        // Kein Client verbunden: forward darf nicht paniken.
+        relay.forward("t", Role::Host, "x".into());
+    }
+
+    #[test]
+    fn rooms_separate_by_token() {
+        let relay = Relay::default();
+        let (a_host, _a_rx) = mpsc::unbounded_channel();
+        let (b_client, mut b_rx) = mpsc::unbounded_channel();
+        relay.join("a", Role::Host, a_host);
+        relay.join("b", Role::Client, b_client);
+        // Host in Raum „a“, Client in Raum „b“: keine Zustellung.
+        relay.forward("a", Role::Host, "x".into());
+        assert!(b_rx.try_recv().is_err());
+    }
+}
