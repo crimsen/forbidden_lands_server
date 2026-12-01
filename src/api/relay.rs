@@ -19,6 +19,7 @@ use axum::routing::get;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use crate::api::AppState;
@@ -106,6 +107,15 @@ impl Relay {
         }
     }
 
+    /// Ob die Gegenseite der übergebenen Rolle im Raum schon da ist.
+    pub fn peer_present(&self, token: &str, role: Role) -> bool {
+        let rooms = self.rooms.lock().expect("Relay-Mutex");
+        rooms.get(token).is_some_and(|room| match role {
+            Role::Host => room.client.is_some(),
+            Role::Client => room.host.is_some(),
+        })
+    }
+
     /// Leitet Text an die Gegenseite weiter (no-op, wenn sie fehlt).
     pub fn forward(&self, token: &str, from: Role, text: String) {
         let rooms = self.rooms.lock().expect("Relay-Mutex");
@@ -139,19 +149,35 @@ async fn upgrade(
     ws.on_upgrade(move |socket| handle(socket, query, state.relay))
 }
 
+/// Kurzer, stabiler Log-Identifikator eines Kopplungscodes (kein Klartext).
+fn short_code(token: &str) -> String {
+    let digest = Sha256::digest(token.as_bytes());
+    hex::encode(&digest[..4])
+}
+
 async fn handle(socket: WebSocket, query: RelayQuery, relay: Relay) {
     let role = match query.role.as_str() {
         "host" => Role::Host,
         "client" => Role::Client,
-        _ => return,
+        other => {
+            tracing::warn!("Relay: unbekannte Rolle '{other}' abgelehnt");
+            return;
+        }
     };
     let token = query.token;
     if token.is_empty() {
+        tracing::warn!("Relay: leerer Kopplungscode abgelehnt");
         return;
     }
+    let code = short_code(&token);
 
+    let paired = relay.peer_present(&token, role);
     let (sender, mut outgoing) = mpsc::unbounded_channel::<String>();
     relay.join(&token, role, sender);
+    tracing::info!(
+        "Relay: {role:?} verbunden [{code}] — {}",
+        if paired { "gekoppelt" } else { "wartet auf Gegenseite" }
+    );
 
     let (mut sink, mut source) = socket.split();
     loop {
@@ -168,11 +194,24 @@ async fn handle(socket: WebSocket, query: RelayQuery, relay: Relay) {
                     Message::Text(text) => {
                         if text.len() > MAX_MESSAGE_BYTES {
                             tracing::warn!(
-                                "Relay: Nachricht zu groß ({} Bytes)",
+                                "Relay: Nachricht zu groß ({} Bytes) [{code}]",
                                 text.len()
                             );
                             continue;
                         }
+                        let kind = serde_json::from_str::<serde_json::Value>(&text)
+                            .ok()
+                            .and_then(|value| {
+                                value
+                                    .get("type")
+                                    .and_then(|t| t.as_str())
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_else(|| "?".to_string());
+                        tracing::debug!(
+                            "Relay: {kind} von {role:?} → Gegenseite ({} B) [{code}]",
+                            text.len()
+                        );
                         relay.forward(&token, role, text.to_string());
                     }
                     Message::Close(_) => break,
@@ -183,6 +222,7 @@ async fn handle(socket: WebSocket, query: RelayQuery, relay: Relay) {
     }
 
     relay.leave(&token, role);
+    tracing::info!("Relay: {role:?} getrennt [{code}]");
 }
 
 #[cfg(test)]

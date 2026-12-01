@@ -34,6 +34,8 @@ services:
     environment:
       DATABASE_URL: mysql://${DB_USER:-forbidden_lands}:${DB_PASSWORD}@db:3306/${DB_NAME:-forbidden_lands}
       BIND_ADDR: 0.0.0.0:8787
+      # Relay-/Bridge-Logs sichtbar machen (Relay meldet debug-Ebene).
+      RUST_LOG: info,forbidden_lands_server=debug
     ports:
       # Nur lokal veröffentlichen; der Apache-Reverse-Proxy proxyt nach außen.
       - "127.0.0.1:8787:8787"
