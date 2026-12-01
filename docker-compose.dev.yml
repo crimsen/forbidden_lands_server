@@ -1,0 +1,49 @@
+# Lokaler Dev-Stack zum Testen des Cloud-Sync: MariaDB + Server.
+#
+# Bewusst getrennt von docker-compose.yml (produktionsnah): feste Dev-Zugänge
+# ohne .env, veröffentlichter DB-Port zur Inspektion, eigenes Volume.
+#
+# Starten:
+#   docker compose -f docker-compose.dev.yml -p fl-dev up -d --build
+#   curl http://127.0.0.1:8787/health
+# Spieler anlegen (Secret wird einmalig ausgegeben):
+#   docker compose -f docker-compose.dev.yml -p fl-dev run --rm server player add "Dev"
+# Logs / Stopp / Daten zurücksetzen:
+#   docker compose -f docker-compose.dev.yml -p fl-dev logs -f server
+#   docker compose -f docker-compose.dev.yml -p fl-dev down
+#   docker compose -f docker-compose.dev.yml -p fl-dev down -v
+
+services:
+  db:
+    image: mariadb:11.4
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: forbidden_lands
+      MARIADB_USER: forbidden_lands
+      MARIADB_PASSWORD: dev
+      MARIADB_ROOT_PASSWORD: devroot
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    volumes:
+      - db-data-dev:/var/lib/mysql
+    ports:
+      # Nur zur Inspektion; der Server erreicht die DB im Compose-Netz.
+      - "127.0.0.1:3307:3306"
+
+  server:
+    build: .
+    restart: unless-stopped
+    # Nur Reihenfolge; ob die DB schon bereit ist, egalisiert `restart` oben
+    # (podman-compose wertet `condition: service_healthy` nicht immer aus).
+    depends_on:
+      - db
+    environment:
+      DATABASE_URL: mysql://forbidden_lands:dev@db:3306/forbidden_lands
+      BIND_ADDR: 0.0.0.0:8787
+      RUST_LOG: info,forbidden_lands_server=debug
+    ports:
+      - "127.0.0.1:8787:8787"
+
+volumes:
+  db-data-dev:

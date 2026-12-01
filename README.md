@@ -26,6 +26,44 @@ Server läuft dann auf `http://127.0.0.1:8787`. In Produktion steht davor ein
 Apache-Reverse-Proxy (TLS). Der Relay ist unter `/bridge/relay` erreichbar; ein
 Apache-vHost-Template liegt unter `deploy/apache-relay.conf`.
 
+## Lokaler Dev-Stack (Test)
+
+Eigenständiger Stack mit festen Dev-Zugängen (kein `.env`), veröffentlichtem
+DB-Port und eigenem Volume — zum Testen von Auto-Sync und Konflikten:
+
+```bash
+cd forbidden_lands_server
+docker compose -f docker-compose.dev.yml -p fl-dev up -d --build
+curl http://127.0.0.1:8787/health                 # {"status":"ok",...}
+
+# Spieler anlegen; das Secret wird einmalig ausgegeben (in die App eintragen):
+docker compose -f docker-compose.dev.yml -p fl-dev run --rm server player add "Dev"
+
+# Logs / Stopp / Daten zurücksetzen:
+docker compose -f docker-compose.dev.yml -p fl-dev logs -f server
+docker compose -f docker-compose.dev.yml -p fl-dev down
+docker compose -f docker-compose.dev.yml -p fl-dev down -v
+```
+
+In der App (Branch `feature/cloud-sync`) als Serveradresse
+`http://127.0.0.1:8787` und das Secret aus `player add` eintragen.
+
+### Einen Konflikt gezielt provozieren
+
+So zeigt der neue Vergleichsdialog etwas an: den Serverstand hochsetzen, damit
+die App danach mit einem veralteten `baseRev` schiebt (→ 409).
+
+```bash
+SECRET='<secret>'; BASE=http://127.0.0.1:8787
+curl -s -H "Authorization: Bearer $SECRET" $BASE/v1/characters      # id + rev merken
+curl -s -X PUT -H "Authorization: Bearer $SECRET" -H 'Content-Type: application/json' \
+  -d '{"name":"Dev","baseRev":<rev>,"deleted":false,"payload":"{\"name\":\"Dev\",\"notes\":\"vom Server\"}"}' \
+  $BASE/v1/characters/<id>
+```
+
+Danach den Charakter in der App ändern; der nächste Abgleich erhält 409 und
+bietet „Vergleichen“ an.
+
 ## Relay der Owlbear-Bridge
 
 App (Host) und Extension (Client) verbinden sich **ausgehend** und werden über
