@@ -1,8 +1,9 @@
 # forbidden-lands-server
 
 Cloud-Server für **Verbotene Lande**: synchronisiert Charaktere zwischen den
-Geräten eines Spielers. Später kommen der WSS-Relay der Owlbear-Bridge und die
-teilbare **Burg** dazu.
+Geräten eines Spielers. Enthält außerdem den **WSS-Relay** der Owlbear-Bridge
+(Leitung `<->` Kopplung von App und Extension). Die teilbare **Burg** kommt
+später dazu.
 
 ## Überblick
 
@@ -22,7 +23,23 @@ docker compose up -d --build
 ```
 
 Server läuft dann auf `http://127.0.0.1:8787`. In Produktion steht davor ein
-Apache-Reverse-Proxy (TLS, `/relay` später über `mod_proxy_wss`).
+Apache-Reverse-Proxy (TLS). Der Relay ist unter `/bridge/relay` erreichbar; ein
+Apache-vHost-Template liegt unter `deploy/apache-relay.conf`.
+
+## Relay der Owlbear-Bridge
+
+App (Host) und Extension (Client) verbinden sich **ausgehend** und werden über
+den Kopplungscode gepaart — das umgeht Chromes Local-Network-Access-Blockade
+gegen `ws://localhost`:
+
+```
+GET /bridge/relay?token=<Kopplungscode>&role=host|client   (WebSocket)
+```
+
+Das Relay leitet nur Text durch und kennt das Protokoll nicht; es meldet jeder
+Seite, ob die Gegenseite da/weg ist (`{"type":"peer","connected":true|false}`).
+Die Kopplung ist damit reihenfolge-unabhängig. Verbindungen und Nachrichten
+werden geloggt (Rolle + **gehashter** Code), nicht im Klartext.
 
 ## Spieler registrieren
 
