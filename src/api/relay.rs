@@ -26,6 +26,10 @@ use crate::api::AppState;
 /// Obergrenze einer weitergeleiteten Nachricht (DoS-Schutz, wie in der App).
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 
+/// Relay-erzeugte Anwesenheitsmeldung an eine Seite über ihre Gegenseite.
+const PEER_CONNECTED: &str = r#"{"v":1,"type":"peer","connected":true}"#;
+const PEER_DISCONNECTED: &str = r#"{"v":1,"type":"peer","connected":false}"#;
+
 /// Welche Seite der Bridge eine Relay-Verbindung ist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -46,32 +50,59 @@ struct Room {
 }
 
 impl Relay {
-    /// Trägt eine Seite eines Raums ein (ersetzt eine ältere Verbindung).
+    /// Trägt eine Seite eines Raums ein (ersetzt eine ältere Verbindung). Ist
+    /// die Gegenseite schon da, werden beide über die Paarung geweckt.
     pub fn join(
         &self,
         token: &str,
         role: Role,
         sender: mpsc::UnboundedSender<String>,
     ) {
-        let mut rooms = self.rooms.lock().expect("Relay-Mutex");
-        let room = rooms.entry(token.to_string()).or_default();
-        match role {
-            Role::Host => room.host = Some(sender),
-            Role::Client => room.client = Some(sender),
+        let peer = {
+            let mut rooms = self.rooms.lock().expect("Relay-Mutex");
+            let room = rooms.entry(token.to_string()).or_default();
+            match role {
+                Role::Host => {
+                    let peer = room.client.clone();
+                    room.host = Some(sender.clone());
+                    peer
+                }
+                Role::Client => {
+                    let peer = room.host.clone();
+                    room.client = Some(sender.clone());
+                    peer
+                }
+            }
+        };
+        if let Some(peer) = peer {
+            let _ = peer.send(PEER_CONNECTED.to_string());
+            let _ = sender.send(PEER_CONNECTED.to_string());
         }
     }
 
-    /// Entfernt eine Seite; leere Räume werden verworfen.
+    /// Entfernt eine Seite; leere Räume werden verworfen. Die verbliebene Seite
+    /// wird über das Wegfallen ihrer Gegenseite informiert.
     pub fn leave(&self, token: &str, role: Role) {
-        let mut rooms = self.rooms.lock().expect("Relay-Mutex");
-        if let Some(room) = rooms.get_mut(token) {
-            match role {
-                Role::Host => room.host = None,
-                Role::Client => room.client = None,
-            }
+        let peer = {
+            let mut rooms = self.rooms.lock().expect("Relay-Mutex");
+            let Some(room) = rooms.get_mut(token) else { return };
+            let peer = match role {
+                Role::Host => {
+                    room.host = None;
+                    room.client.clone()
+                }
+                Role::Client => {
+                    room.client = None;
+                    room.host.clone()
+                }
+            };
             if room.host.is_none() && room.client.is_none() {
                 rooms.remove(token);
             }
+            peer
+        };
+        if let Some(peer) = peer {
+            let _ = peer.send(PEER_DISCONNECTED.to_string());
         }
     }
 
@@ -158,6 +189,10 @@ async fn handle(socket: WebSocket, query: RelayQuery, relay: Relay) {
 mod tests {
     use super::*;
 
+    fn drain(rx: &mut mpsc::UnboundedReceiver<String>) {
+        while rx.try_recv().is_ok() {}
+    }
+
     #[test]
     fn forwards_only_to_the_peer() {
         let relay = Relay::default();
@@ -165,6 +200,9 @@ mod tests {
         let (client_tx, mut client_rx) = mpsc::unbounded_channel();
         relay.join("t", Role::Host, host_tx);
         relay.join("t", Role::Client, client_tx);
+        // Beide Seiten wurden über die frisch entstandene Paarung geweckt.
+        drain(&mut host_rx);
+        drain(&mut client_rx);
 
         relay.forward("t", Role::Host, "vom-host".into());
         assert_eq!(client_rx.try_recv().as_deref(), Ok("vom-host"));
@@ -172,6 +210,33 @@ mod tests {
 
         relay.forward("t", Role::Client, "vom-client".into());
         assert_eq!(host_rx.try_recv().as_deref(), Ok("vom-client"));
+        assert!(client_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn notifies_both_sides_when_paired() {
+        let relay = Relay::default();
+        let (host_tx, mut host_rx) = mpsc::unbounded_channel();
+        let (client_tx, mut client_rx) = mpsc::unbounded_channel();
+        relay.join("t", Role::Host, host_tx);
+        // Noch keine Gegenseite → keine Meldung.
+        assert!(host_rx.try_recv().is_err());
+        relay.join("t", Role::Client, client_tx);
+        assert_eq!(host_rx.try_recv().as_deref(), Ok(PEER_CONNECTED));
+        assert_eq!(client_rx.try_recv().as_deref(), Ok(PEER_CONNECTED));
+    }
+
+    #[test]
+    fn notifies_the_remaining_side_on_leave() {
+        let relay = Relay::default();
+        let (host_tx, mut host_rx) = mpsc::unbounded_channel();
+        let (client_tx, mut client_rx) = mpsc::unbounded_channel();
+        relay.join("t", Role::Host, host_tx);
+        relay.join("t", Role::Client, client_tx);
+        drain(&mut host_rx);
+        drain(&mut client_rx);
+        relay.leave("t", Role::Client);
+        assert_eq!(host_rx.try_recv().as_deref(), Ok(PEER_DISCONNECTED));
         assert!(client_rx.try_recv().is_err());
     }
 
